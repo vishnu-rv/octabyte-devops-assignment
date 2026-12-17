@@ -1,0 +1,79 @@
+name: Build, Scan & Deploy Pipeline
+on:
+  push:
+    branches: [ main ]
+env:
+  IMAGE_NAME: ${{ secrets.DOCKER_USERNAME }}/octabyte-devops-app
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Tests
+        working-directory: ./app
+        run: |
+          pip install -r requirements.txt
+          PYTHONPATH=. pytest
+      - name: Build Docker Image
+        run: docker build -t $IMAGE_NAME:${{ github.sha }} ./app
+      - name: Container Scan (Trivy)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Push Image
+        run: |
+          docker tag $IMAGE_NAME:${{ github.sha }} $IMAGE_NAME:latest
+          docker push $IMAGE_NAME:${{ github.sha }}
+          docker push $IMAGE_NAME:latest
+
+  deploy-staging:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-south-1
+      - name: Deploy to Staging EC2
+        run: |
+          aws ssm send-command \
+            --instance-ids "${{ secrets.STAGING_EC2_ID }}" \
+            --document-name "AWS-RunShellScript" \
+            --parameters 'commands=["docker pull ${{ env.IMAGE_NAME }}:latest","docker stop app || true","docker rm app || true","docker run -d --name app -p 80:80 ${{ env.IMAGE_NAME }}:latest"]'
+
+  deploy-production:
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-south-1
+      - name: Deploy to Production EC2
+        run: |
+          aws ssm send-command \
+            --instance-ids "${{ secrets.PROD_EC2_ID }}" \
+            --document-name "AWS-RunShellScript" \
+            --parameters 'commands=["docker pull ${{ env.IMAGE_NAME }}:latest","docker stop app || true","docker rm app || true","docker run -d --name app -p 80:80 ${{ env.IMAGE_NAME }}:latest"]'
+
+  notify-failure:
+    if: failure()
+    needs: [build-and-push, deploy-staging, deploy-production]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Slack Failure Alert
+        run: |
+          curl -X POST -H 'Content-type: application/json' \
+          --data '{"text":"Deployment Failed for ${{ github.sha }}"}' \
+          ${{ secrets.SLACK_WEBHOOK_URL }}

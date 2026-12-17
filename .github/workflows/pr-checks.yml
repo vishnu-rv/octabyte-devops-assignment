@@ -1,0 +1,23 @@
+name: PR Checks & Security Scan
+on:
+  pull_request:
+    branches: [ main ]
+jobs:
+  test-and-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run Unit Tests
+        working-directory: ./app
+        run: |
+          pip install -r requirements.txt
+          PYTHONPATH=. pytest
+      - name: Trivy Vulnerability Scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: './app'
+          severity: 'CRITICAL,HIGH'
